@@ -127,7 +127,12 @@ CORS(
         r"/api/*": {
             "origins": "*",
             "methods": ["GET", "POST", "OPTIONS"],
-            "allow_headers": ["Content-Type", "Authorization", "X-Session-Id"],
+            "allow_headers": [
+                "Content-Type",
+                "Authorization",
+                "X-Session-Id",
+                "X-Device-Id",
+            ],
         }
     },
     supports_credentials=False,
@@ -234,6 +239,102 @@ def _logs_col() -> Optional[Collection]:
     return None if db is None else db["interpretation_logs"]
 
 
+def _text_usage_col() -> Optional[Collection]:
+    db = _db()
+    return None if db is None else db["text_usage_stats"]
+
+
+def _feedback_col() -> Optional[Collection]:
+    db = _db()
+    return None if db is None else db["feedback"]
+
+
+_text_usage_memory: dict[str, dict[str, int]] = {}
+_text_usage_lock = threading.Lock()
+TEXT_SUGGESTION_MIN_COUNT = _env_int("TEXT_SUGGESTION_MIN_COUNT", 1)
+TEXT_SUGGESTION_MIN_PREFIX = _env_int("TEXT_SUGGESTION_MIN_PREFIX", 1)
+TEXT_SUGGESTION_DEFAULT_LIMIT = _env_int("TEXT_SUGGESTION_DEFAULT_LIMIT", 8)
+
+
+def _usage_scope() -> str:
+    user = _extract_bearer_user()
+    if user:
+        return f"user:{_doc_id(user)}"
+    device = request.headers.get("X-Device-Id", "").strip()
+    if device:
+        return f"device:{device[:64]}"
+    sid = _get_session_id()
+    if sid:
+        return f"session:{sid}"
+    return "anonymous"
+
+
+def _tokens_from_text(text: str) -> list[str]:
+    stripped = text.strip()
+    if not stripped:
+        return []
+    words = [w for w in re.split(r"\s+", stripped) if w]
+    tokens: list[str] = []
+    if len(words) > 1:
+        tokens.append(stripped.lower())
+    tokens.extend(w.lower() for w in words)
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in tokens:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def _record_text_usage(text: str) -> None:
+    tokens = _tokens_from_text(text)
+    if not tokens:
+        return
+    scope = _usage_scope()
+    now = datetime.now(timezone.utc)
+    col = _text_usage_col()
+    for token in tokens:
+        if col is not None:
+            col.update_one(
+                {"scope": scope, "token": token},
+                {"$inc": {"count": 1}, "$set": {"lastUsed": now}},
+                upsert=True,
+            )
+        else:
+            with _text_usage_lock:
+                bucket = _text_usage_memory.setdefault(scope, {})
+                bucket[token] = bucket.get(token, 0) + 1
+
+
+def _text_suggestions_for_scope(
+    scope: str, prefix: str, limit: int
+) -> list[dict[str, Any]]:
+    col = _text_usage_col()
+    if col is not None:
+        query: dict[str, Any] = {
+            "scope": scope,
+            "count": {"$gte": TEXT_SUGGESTION_MIN_COUNT},
+        }
+        if prefix:
+            query["token"] = {"$regex": f"^{re.escape(prefix)}"}
+        cursor = col.find(query, {"_id": 0, "token": 1, "count": 1}).sort(
+            [("count", -1), ("token", 1)]
+        ).limit(limit)
+        return [{"text": d["token"], "count": int(d.get("count", 0))} for d in cursor]
+
+    with _text_usage_lock:
+        bucket = _text_usage_memory.get(scope, {})
+    matches = [
+        (token, count)
+        for token, count in bucket.items()
+        if count >= TEXT_SUGGESTION_MIN_COUNT
+        and (not prefix or token.startswith(prefix))
+    ]
+    matches.sort(key=lambda x: (-x[1], x[0]))
+    return [{"text": t, "count": c} for t, c in matches[:limit]]
+
+
 def _doc_id(doc: dict) -> str:
     return str(doc.get("_id", ""))
 
@@ -254,6 +355,13 @@ def _user_public(doc: dict) -> dict:
         joined_at = joined_raw.strftime("%Y-%m-%d")
     else:
         joined_at = str(joined_raw or "")[:10] or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    updated_raw = doc.get("updatedAt")
+    if isinstance(updated_raw, datetime):
+        updated_at = updated_raw.isoformat()
+    else:
+        updated_at = str(updated_raw or "")
+
     return {
         "id": _doc_id(doc),
         "name": name,
@@ -262,6 +370,14 @@ def _user_public(doc: dict) -> dict:
         "status": status,
         "joinedAt": joined_at,
         "profileCompleted": bool(doc.get("profileCompleted", False)),
+        "profileCompletionRequested": bool(doc.get("profileCompletionRequested", False)),
+        "userType": str(doc.get("userType", "")).strip(),
+        "purpose": str(doc.get("purpose", "")).strip(),
+        "communicationMode": str(doc.get("communicationMode", "")).strip(),
+        "institution": str(doc.get("institution", "")).strip(),
+        "address": str(doc.get("address", "")).strip(),
+        "additionalInfo": str(doc.get("additionalInfo", "")).strip(),
+        "updatedAt": updated_at,
     }
 
 
@@ -1065,6 +1181,24 @@ def users_list() -> tuple[str, int]:
     return jsonify(users), 200
 
 
+@app.get("/api/users/<user_id>")
+def users_get_one(user_id: str) -> tuple[str, int]:
+    col = _users_col()
+    if col is None:
+        return jsonify({"error": "DATABASE_URL is not configured."}), 503
+    from bson import ObjectId
+    try:
+        oid = ObjectId(user_id)
+    except Exception:
+        return jsonify({"error": "Invalid user id"}), 400
+    doc = col.find_one({"_id": oid})
+    if doc is None:
+        return jsonify({"error": "User not found"}), 404
+    public = _user_public(doc)
+    print(f"[DEBUG] Get user {user_id}: {public}")
+    return jsonify(public), 200
+
+
 @app.post("/api/users/invite")
 def users_invite() -> tuple[str, int]:
     col = _users_col()
@@ -1112,6 +1246,8 @@ def users_update(user_id: str) -> tuple[str, int]:
         status = str(payload.get("status", "")).strip()
         if status in {"Active", "Invited", "Disabled"}:
             updates["status"] = status
+    if "profileCompletionRequested" in payload:
+        updates["profileCompletionRequested"] = bool(payload.get("profileCompletionRequested", False))
     if not updates:
         return jsonify({"error": "No valid updates provided"}), 400
     from bson import ObjectId
@@ -1338,6 +1474,7 @@ def complete_profile() -> tuple[str, int]:
     if user is None:
         return jsonify({"message": "Unauthorized."}), 401
     payload = request.get_json(silent=True) or {}
+    print(f"[DEBUG] Profile complete payload: {payload}")
     updates = {
         "profileCompleted": True,
         "userType": str(payload.get("userType", "")).strip(),
@@ -1348,10 +1485,55 @@ def complete_profile() -> tuple[str, int]:
         "additionalInfo": str(payload.get("additionalInfo", "")).strip(),
         "updatedAt": datetime.now(timezone.utc),
     }
+    print(f"[DEBUG] Updates to save: {updates}")
     col.update_one({"_id": user["_id"]}, {"$set": updates})
     saved = col.find_one({"_id": user["_id"]}) or user
+    print(f"[DEBUG] Saved user data: {saved}")
     _record_admin_log("Profile Complete", "Completed", user=saved.get("name", "Unknown"), duration="0m 01s")
     return jsonify({"ok": True, "user": _user_public(saved)}), 200
+
+
+@app.post("/api/feedback")
+def submit_feedback() -> tuple[str, int]:
+    col = _feedback_col()
+    if col is None:
+        return jsonify({"message": "DATABASE_URL is not configured."}), 503
+    payload = request.get_json(silent=True) or {}
+    name = str(payload.get("name", "")).strip()
+    email = str(payload.get("email", "")).strip().lower()
+    topic = str(payload.get("topic", "")).strip()
+    message = str(payload.get("message", "")).strip()
+    if not name or not email or not message:
+        return jsonify({"message": "Name, email, and message are required."}), 400
+    
+    doc = {
+        "name": name,
+        "email": email,
+        "topic": topic, # e.g. "feedback", "issue"
+        "message": message,
+        "status": "Pending",
+        "createdAt": datetime.now(timezone.utc),
+    }
+    col.insert_one(doc)
+    return jsonify({"message": "Feedback submitted successfully."}), 201
+
+
+@app.get("/api/feedback")
+def get_feedback() -> tuple[str, int]:
+    col = _feedback_col()
+    if col is None:
+        return jsonify({"message": "DATABASE_URL is not configured."}), 503
+    user = _extract_bearer_user()
+    if not user or user.get("role") != "admin":
+        return jsonify({"message": "Unauthorized. Admin access required."}), 403
+    
+    entries = []
+    for doc in col.find().sort("createdAt", -1).limit(500):
+        doc["_id"] = str(doc["_id"])
+        if isinstance(doc.get("createdAt"), datetime):
+            doc["createdAt"] = doc["createdAt"].isoformat() + "Z"
+        entries.append(doc)
+    return jsonify(entries), 200
 
 
 @app.get("/api/prediction")
@@ -1825,6 +2007,22 @@ def _commons_image_url_for_sign_letter(letter: str) -> Optional[str]:
     return None
 
 
+@app.get("/api/text-suggestions")
+def text_suggestions() -> tuple[str, int]:
+    """Personal history only — words/phrases this user translated before."""
+    prefix = str(request.args.get("q", "")).strip().lower()
+    try:
+        limit = int(request.args.get("limit", TEXT_SUGGESTION_DEFAULT_LIMIT))
+    except ValueError:
+        limit = TEXT_SUGGESTION_DEFAULT_LIMIT
+    limit = max(1, min(limit, 20))
+    if prefix and len(prefix) < TEXT_SUGGESTION_MIN_PREFIX:
+        return jsonify({"suggestions": []}), 200
+    scope = _usage_scope()
+    suggestions = _text_suggestions_for_scope(scope, prefix, limit)
+    return jsonify({"suggestions": suggestions}), 200
+
+
 @app.post("/api/text-to-sign")
 def text_to_sign() -> tuple[str, int]:
     """
@@ -1835,6 +2033,8 @@ def text_to_sign() -> tuple[str, int]:
     text = payload.get("text", "")
     if not isinstance(text, str):
         return jsonify({"error": "text must be a string"}), 400
+
+    _record_text_usage(text)
 
     items: list[dict] = []
     for i, ch in enumerate(text):
@@ -1922,7 +2122,11 @@ def _translate_en_to_target(text: str, target: str) -> Optional[str]:
     if not isinstance(translated, str):
         return None
 
-    cleaned = translated.strip()
+    cleaned = re.sub(r"<\s*/?\s*[\w.-]+(?:\s+[^>]*)?\s*/?>", "", translated.strip())
+    cleaned = re.sub(r"<[^>]*>", "", cleaned)
+    cleaned = re.sub(r"&lt;\s*/?\s*[\w.-]+(?:\s+[^&]*)?\s*&gt;", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"&(?:#x?[0-9a-f]+|[a-z][a-z0-9]+);", "", cleaned, flags=re.I)
+    cleaned = cleaned.strip()
     if not cleaned:
         return None
     upper = cleaned.upper()
@@ -1975,6 +2179,41 @@ def translate_detected() -> tuple[str, int]:
     return jsonify({"text": translated, "fallback": False}), 200
 
 
+def _seed_admin_user() -> None:
+    try:
+        col = _users_col()
+        if col is None:
+            print("[WARNING] Cannot seed admin: _users_col() is None.", flush=True)
+            return
+        existing = col.find_one({"email": "poulo@gmail.com"})
+        if existing:
+            col.update_one(
+                {"_id": existing["_id"]},
+                {
+                    "$set": {
+                        "role": "admin",
+                        "passwordHash": generate_password_hash("12345678"),
+                        "status": "Active"
+                    }
+                }
+            )
+            print("[INFO] Seeded admin user 'poulo@gmail.com' updated/enforced.", flush=True)
+        else:
+            doc = {
+                "email": "poulo@gmail.com",
+                "name": "Admin Poulo",
+                "role": "admin",
+                "passwordHash": generate_password_hash("12345678"),
+                "status": "Active",
+                "profileCompleted": True,
+                "createdAt": datetime.now(timezone.utc),
+            }
+            col.insert_one(doc)
+            print("[INFO] Seeded admin user 'poulo@gmail.com' created.", flush=True)
+    except Exception as e:
+        print(f"[WARNING] Could not seed admin user: {e}", flush=True)
+
+
 if __name__ == "__main__":
     # Local dev: load vision stack before accepting traffic (avoids endless 503 warming-up).
     print("Loading sign detection model (first run may take 1–2 minutes)...", flush=True)
@@ -1983,6 +2222,7 @@ if __name__ == "__main__":
         print(f"Sign model failed to load:\n{_load_error}", flush=True)
         raise SystemExit(1)
     print(f"Sign model ready ({SIGN_DETECTOR_KIND}). Starting API...", flush=True)
+    _seed_admin_user()
 
     port_env = os.getenv("PORT")
     host = "0.0.0.0" if port_env else os.getenv("API_HOST", "0.0.0.0")
